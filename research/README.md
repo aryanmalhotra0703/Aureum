@@ -77,6 +77,34 @@ convention above (recording exactly which raw dataset version a
 processed dataset was derived from) is worth using consistently for
 this reason.
 
+## Version pinning — when "latest" is and isn't appropriate
+
+`load_dataset(category, name)` defaults to `version="latest"`. That's
+convenient for notebooks and exploration, but it's a real risk for
+anything meant to be *reproducible* — if new data lands between two
+runs of the same code, `"latest"` silently changes what's loaded, and
+the same code can produce different results on different days without
+any visible signal that happened. This directly undermines what
+versioning exists for in the first place.
+
+**The rule: feature-computation code and anything Samarth's
+look-ahead-bias audit needs to review must pin an explicit version
+number, never `"latest"`.**
+
+```python
+# Fine in a notebook — you're actively exploring, drift is expected
+df = load_dataset("raw", "btcusdt_candles_1m")
+
+# NOT fine in feature-engine code — pin it explicitly instead
+df = load_dataset("raw", "btcusdt_candles_1m", version=3)
+```
+
+This isn't mechanically enforced (the same way the `research/` vs
+`core/`/`services/` boundary is, via
+`test_research_boundary.py`) — it relies on code review catching a
+bare `"latest"` call inside feature-computation code. Worth treating
+as a real review checklist item, not just an informal habit.
+
 ## Where the actual data lives
 
 `data/raw/` and `data/processed/` are gitignored — dataset files

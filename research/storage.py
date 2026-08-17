@@ -101,10 +101,22 @@ def save_dataset(
     category: Category,
     source: str,
     metadata: dict[str, Any] | None = None,
+    max_retries: int = 5,
 ) -> int:
     """
     Saves a new version of a dataset. Never overwrites a previous
     version — always creates the next one.
+
+    Concurrency note: _next_version() reads the directory, then a
+    separate mkdir() call creates it — two concurrent saves for the
+    same dataset could both compute the same "next" version number.
+    Fixed with mkdir(exist_ok=False) + a bounded retry: a collision
+    raises FileExistsError instead of silently overwriting, and this
+    function retries with the next number rather than surfacing that
+    error to the caller. Genuinely concurrent writers therefore each
+    still succeed, just with version numbers assigned in whatever
+    order they actually finish, instead of one silently clobbering
+    the other's data. (Found in review — thanks.)
 
     Args:
         name: dataset identifier, e.g. "btcusdt_candles_1m"
@@ -121,15 +133,36 @@ def save_dataset(
                   documenting exact start/end timestamps and any gaps
                   found; that goes here, e.g.
                   {"start": "2024-01-01T00:00:00Z", "end": "...", "gaps": [...]}
+        max_retries: how many times to retry on a version collision
+                     before giving up (default 5 — should never
+                     realistically be exhausted outside of a genuine
+                     stress test)
 
     Returns the new version number.
     """
     if df.empty:
         raise ValueError(f"Refusing to save an empty dataframe for dataset {name!r}")
 
-    version = _next_version(category, name)
-    version_dir = _dataset_dir(category, name) / f"v{version}"
-    version_dir.mkdir(parents=True, exist_ok=True)
+    version = None
+    version_dir = None
+    for attempt in range(max_retries):
+        version = _next_version(category, name)
+        candidate_dir = _dataset_dir(category, name) / f"v{version}"
+        try:
+            candidate_dir.mkdir(parents=True, exist_ok=False)
+            version_dir = candidate_dir
+            break
+        except FileExistsError:
+            # Someone else grabbed this version number between our
+            # _next_version() read and this mkdir() — try the next one.
+            continue
+
+    if version_dir is None:
+        raise RuntimeError(
+            f"Could not save dataset {name!r} (category={category!r}) after "
+            f"{max_retries} attempts — persistent version collisions, which "
+            f"shouldn't happen outside of heavy concurrent-write contention"
+        )
 
     data_path = version_dir / "data.parquet"
     df.to_parquet(data_path, index=False)
@@ -155,6 +188,15 @@ def load_dataset(category: Category, name: str, version: int | str = "latest") -
     """
     Loads a dataset. version="latest" (default) loads the highest
     version number; pass an explicit int to load a specific one.
+
+    IMPORTANT for feature-computation / anything Samarth's look-ahead-
+    bias audit will review: pin an explicit version number, don't use
+    "latest". If new data lands between two runs of the same code,
+    "latest" silently changes what gets loaded — the same code can then
+    produce different results on different days with no visible signal
+    that happened, which defeats the reproducibility this versioning
+    system exists for. "latest" is fine for notebooks/exploration,
+    where that drift is expected and not a correctness problem.
     """
     dataset_dir = _dataset_dir(category, name)
     if not dataset_dir.exists():

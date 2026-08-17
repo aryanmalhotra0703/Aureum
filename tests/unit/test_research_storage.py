@@ -5,14 +5,21 @@ Confirms research/storage.py's versioning actually works: old versions
 are never overwritten, "latest" resolves correctly, data round-trips
 accurately, manifests capture the right metadata, and raw/processed
 categories stay separate.
-"""
-import shutil
 
+Isolation note: these tests redirect research.storage.DATA_ROOT to a
+pytest tmp_path for the duration of each test, rather than touching
+the real data/ folder. An earlier version of this fixture called
+shutil.rmtree() directly on the real DATA_ROOT to reset state between
+tests — which deleted real content outside the tests' own scope,
+including the committed data/raw/.gitkeep and data/processed/.gitkeep
+placeholders, and would have deleted any real locally-saved datasets
+too. Tests must never operate on the real data/ directory.
+"""
 import pandas as pd
 import pytest
 
+import research.storage as storage_module
 from research.storage import (
-    DATA_ROOT,
     get_manifest,
     list_datasets,
     list_versions,
@@ -22,12 +29,10 @@ from research.storage import (
 
 
 @pytest.fixture(autouse=True)
-def clean_data_dir():
-    if DATA_ROOT.exists():
-        shutil.rmtree(DATA_ROOT)
-    yield
-    if DATA_ROOT.exists():
-        shutil.rmtree(DATA_ROOT)
+def isolated_data_root(tmp_path, monkeypatch):
+    """Redirects DATA_ROOT to a fresh pytest temp directory for each
+    test, so these tests can never touch the real data/ folder."""
+    monkeypatch.setattr(storage_module, "DATA_ROOT", tmp_path / "data")
 
 
 def make_df(n=3, start_price=100.0):
@@ -123,6 +128,57 @@ def test_raw_and_processed_categories_stay_separate():
 
     assert list_datasets("raw") == ["btcusdt_1m"]
     assert list_datasets("processed") == ["btcusdt_1m"]
+
+
+def test_version_collision_does_not_overwrite_existing_data():
+    """
+    Regression test for a real race condition found in review:
+    _next_version() reads the directory, then a separate mkdir() call
+    creates it — two concurrent saves could both compute the same
+    "next" version. Simulates this by manually creating a version
+    directory (as a "concurrent writer" would have) BEFORE calling
+    save_dataset(), and confirms save_dataset() detects the collision,
+    moves to the next version instead, and never touches the
+    pre-existing data.
+    """
+    from research.storage import _dataset_dir
+
+    collision_dir = _dataset_dir("raw", "race_test") / "v1"
+    collision_dir.mkdir(parents=True)
+    (collision_dir / "data.parquet").write_bytes(b"someone else's data, already here")
+
+    version = save_dataset("race_test", make_df(3), category="raw", source="unit_test")
+
+    assert version == 2, "should have skipped past the already-claimed v1"
+    assert (collision_dir / "data.parquet").read_bytes() == b"someone else's data, already here", \
+        "pre-existing v1 data must be completely untouched"
+
+    loaded = load_dataset("raw", "race_test", version=2)
+    assert len(loaded) == 3
+
+
+def test_save_dataset_raises_clearly_if_retries_exhausted():
+    """
+    If _next_version() keeps returning an already-taken number on every
+    single attempt (pathological sustained contention), save_dataset()
+    should fail loudly after max_retries rather than retry forever or
+    silently overwrite. Forced with mocking, since the real
+    _next_version() re-reads directory state each attempt and would
+    naturally find a free slot after one collision — this test is
+    specifically about the "what if it somehow never finds one" case.
+    """
+    from unittest.mock import patch
+
+    from research.storage import _dataset_dir
+
+    # Pre-create v1 so every mocked "_next_version() -> 1" attempt collides.
+    existing = _dataset_dir("raw", "exhausted_test") / "v1"
+    existing.mkdir(parents=True)
+    (existing / "data.parquet").write_bytes(b"placeholder")
+
+    with patch("research.storage._next_version", return_value=1):
+        with pytest.raises(RuntimeError, match="after 3 attempts"):
+            save_dataset("exhausted_test", make_df(), category="raw", source="unit_test", max_retries=3)
 
 
 def test_empty_dataframe_is_rejected():
